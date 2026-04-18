@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Stress Tester</title>
+  <style>
+    body {
+      font-family: Arial;
+      text-align: center;
+      background: #111;
+      color: #fff;
+    }
+    button {
+      padding: 10px 20px;
+      margin: 10px;
+      font-size: 16px;
+      border: none;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    #start { background: green; color: white; }
+    #stop { background: red; color: white; }
+  </style>
+</head>
+<body>
+  <h2>Stress Tester</h2>
+  <button id="start" onclick="startAll()">Start</button>
+  <button id="stop" onclick="stopAll()">Stop</button>
+
+  <canvas id="glCanvas" width="256" height="256" style="display:none;"></canvas>
+
+  <script>
+    // 🔧 CONFIGURATION
+    const CPU_LOAD = 0.4;
+    const UPSTASH_URL = "https://robust-kitten-78595.upstash.io";
+    const UPSTASH_TOKEN = "gQAAAAAAATMDAAIncDEyZjJkNzQyMDQyN2Q0ODEwOTI1ZGY4MTczMWM4MGQzYnAxNzg1OTU";
+    const POLL_INTERVAL = 5000;
+
+    let running = false;
+    let silentAudio;
+
+    // ── KEEP ALIVE ──
+    function createSilentAudio() {
+      const ctx = new AudioContext();
+      const oscillator = ctx.createOscillator();
+      const gain = ctx.createGain();
+      gain.gain.value = 0.001;
+      oscillator.connect(gain);
+      gain.connect(ctx.destination);
+      oscillator.start();
+      return ctx;
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && !silentAudio) {
+        silentAudio = createSilentAudio();
+      }
+    });
+
+    // ── CPU STRESS ──
+    let cpuWorkers = [];
+    function startCPU() {
+      const cores = navigator.hardwareConcurrency || 4;
+      for (let i = 0; i < cores; i++) {
+        const blob = new Blob([`
+          let load = ${CPU_LOAD};
+          function work() {
+            let start = performance.now();
+            while (performance.now() - start < load * 50) {
+              Math.sqrt(Math.random() * 1000000);
+            }
+            setTimeout(work, (1 - load) * 50);
+          }
+          onmessage = function() { work(); }
+        `], { type: "application/javascript" });
+        const w = new Worker(URL.createObjectURL(blob));
+        w.postMessage("start");
+        cpuWorkers.push(w);
+      }
+    }
+    function stopCPU() {
+      cpuWorkers.forEach(w => w.terminate());
+      cpuWorkers = [];
+    }
+
+    // ── RAM STRESS ──
+    let ramInterval;
+    let ramChunks = [];
+    function startRAM() {
+      ramInterval = setInterval(() => {
+        try {
+          // Allocate 5MB chunks
+          ramChunks.push(new Array(1024 * 1024).fill(Math.random()));
+          // Keep max 200MB then trigger GC by releasing
+          if (ramChunks.length > 40) {
+            ramChunks = [];
+          }
+        } catch (e) {}
+      }, 200);
+    }
+    function stopRAM() {
+      clearInterval(ramInterval);
+      ramChunks = [];
+    }
+
+    // ── GPU STRESS ──
+    let gpuAnimFrame;
+    function startGPU() {
+      const canvas = document.getElementById("glCanvas");
+      const gl = canvas.getContext("webgl");
+      if (!gl) return;
+
+      const vsSource = `
+        attribute vec4 aPos;
+        void main() { gl_Position = aPos; }
+      `;
+      const fsSource = `
+        precision mediump float;
+        void main() {
+          float r = 0.0;
+          for(int i = 0; i < 100; i++) {
+            r += sin(float(i)) * cos(float(i));
+          }
+          gl_FragColor = vec4(r, 0.5, 0.5, 1.0);
+        }
+      `;
+
+      function compileShader(type, source) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        return shader;
+      }
+
+      const program = gl.createProgram();
+      gl.attachShader(program, compileShader(gl.VERTEX_SHADER, vsSource));
+      gl.attachShader(program, compileShader(gl.FRAGMENT_SHADER, fsSource));
+      gl.linkProgram(program);
+      gl.useProgram(program);
+
+      const vertices = new Float32Array([
+        -1, -1, 1, -1, -1, 1,
+         1, -1, 1,  1, -1, 1
+      ]);
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+
+      const aPos = gl.getAttribLocation(program, "aPos");
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+      function render() {
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        for (let i = 0; i < 50; i++) {
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+        }
+        gpuAnimFrame = requestAnimationFrame(render);
+      }
+      render();
+    }
+    function stopGPU() {
+      cancelAnimationFrame(gpuAnimFrame);
+    }
+
+    // ── NETWORK STRESS ──
+    let networkRunning = false;
+    async function networkLoop() {
+      while (networkRunning) {
+        try {
+          await fetch("https://httpbin.org/get?t=" + Date.now());
+        } catch (e) {}
+      }
+    }
+    function startNetwork() {
+      networkRunning = true;
+      // Run 4 parallel network loops
+      for (let i = 0; i < 4; i++) networkLoop();
+    }
+    function stopNetwork() {
+      networkRunning = false;
+    }
+
+    // ── STORAGE STRESS ──
+    let storageRunning = false;
+    function startStorage() {
+      storageRunning = true;
+      const req = indexedDB.open("stressDB", 1);
+      req.onupgradeneeded = e => {
+        e.target.result.createObjectStore("data", { keyPath: "id" });
+      };
+      req.onsuccess = e => {
+        const db = e.target.result;
+        function writeLoop() {
+          if (!storageRunning) return;
+          try {
+            const tx = db.transaction("data", "readwrite");
+            const store = tx.objectStore("data");
+            store.put({ id: Date.now(), payload: new Array(1024).fill("x").join("") });
+          } catch (err) {}
+          setTimeout(writeLoop, 100);
+        }
+        writeLoop();
+      };
+    }
+    function stopStorage() {
+      storageRunning = false;
+    }
+
+    // ── MASTER START / STOP ──
+    function startAll() {
+      if (running) return;
+      running = true;
+      startCPU();
+      startRAM();
+      startGPU();
+      startNetwork();
+      startStorage();
+      syncState("start");
+    }
+
+    function stopAll() {
+      if (!running) return;
+      running = false;
+      stopCPU();
+      stopRAM();
+      stopGPU();
+      stopNetwork();
+      stopStorage();
+      syncState("stop");
+    }
+
+    // ── REDIS SYNC ──
+    async function syncState(command) {
+      try {
+        await fetch(`${UPSTASH_URL}/set/cpu_command/${command}`, {
+          headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` }
+        });
+      } catch (e) {}
+    }
+
+    async function pollRedis() {
+      try {
+        const res = await fetch(`${UPSTASH_URL}/get/cpu_command`, {
+          headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` }
+        });
+        const data = await res.json();
+        const command = data.result;
+        if (command === "start" && !running) startAll();
+        else if (command === "stop" && running) stopAll();
+      } catch (e) {}
+    }
+
+    setInterval(pollRedis, POLL_INTERVAL);
+    pollRedis();
+  </script>
+</body>
+</html>
